@@ -7,13 +7,14 @@ from zoneinfo import ZoneInfo
 from PySide6.QtCore import QDate, Qt, QThread
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QDateEdit,
     QDialog,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
     QLabel,
+    QListWidget,
     QMessageBox,
     QPushButton,
     QTableWidget,
@@ -663,6 +664,49 @@ class StatisticsDialog(QDialog):
                 )
         self.report.setPlainText("\n".join(lines))
 
+    def _choose_review_item(self, title, rows):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.resize(1200, 620)
+        layout = QVBoxLayout(dialog)
+
+        show_accepted = QCheckBox("Pokaż również uznane", dialog)
+        layout.addWidget(show_accepted)
+
+        item_list = QListWidget(dialog)
+        layout.addWidget(item_list)
+
+        buttons = QHBoxLayout()
+        cancel_button = QPushButton("Anuluj", dialog)
+        choose_button = QPushButton("Pokaż szczegóły", dialog)
+        buttons.addStretch()
+        buttons.addWidget(cancel_button)
+        buttons.addWidget(choose_button)
+        layout.addLayout(buttons)
+
+        visible_rows = []
+
+        def refresh_list():
+            visible_rows[:] = [
+                row for row in rows if show_accepted.isChecked() or not row[2]
+            ]
+            item_list.clear()
+            item_list.addItems(row[0] for row in visible_rows)
+            choose_button.setEnabled(bool(visible_rows))
+            if visible_rows:
+                item_list.setCurrentRow(0)
+
+        show_accepted.toggled.connect(refresh_list)
+        cancel_button.clicked.connect(dialog.reject)
+        choose_button.clicked.connect(dialog.accept)
+        item_list.itemDoubleClicked.connect(lambda _item: dialog.accept())
+        refresh_list()
+
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        index = item_list.currentRow()
+        return visible_rows[index][1] if index >= 0 else None
+
     def _review_revisions(self):
         if self.snapshot is None or not self.settlements:
             QMessageBox.information(
@@ -689,25 +733,26 @@ class StatisticsDialog(QDialog):
             QMessageBox.information(self, "Rewizje PDF", "Brak rewizji do oceny.")
             return
 
-        labels = []
+        rows = []
         for item in revisions:
             digest, index = item["_pdf_id"]
             filename = self.settlements[digest].get("filename", "Dokument PDF")
-            status = (
-                "UZNANA" if item["_pdf_id"] in self.accepted_revisions else "DO OCENY"
-            )
-            labels.append(
-                f"{status} | {filename} | pozycja {index + 1} | "
-                f"{item['note_count']} | {item['file_name']}"
+            is_accepted = item["_pdf_id"] in self.accepted_revisions
+            status = "UZNANA" if is_accepted else "DO OCENY"
+            rows.append(
+                (
+                    (
+                        f"{status} | {filename} | pozycja {index + 1} | "
+                        f"{item['note_count']} | {item['file_name']}"
+                    ),
+                    item,
+                    is_accepted,
+                )
             )
 
-        selected, accepted = QInputDialog.getItem(
-            self, "Rewizje PDF", "Wybierz pozycję:", labels, 0, False
-        )
-        if not accepted:
+        item = self._choose_review_item("Rewizje PDF", rows)
+        if item is None:
             return
-
-        item = revisions[labels.index(selected)]
         pdf_id = item["_pdf_id"]
         filename = self.settlements[pdf_id[0]].get("filename", "Dokument PDF")
         already_accepted = pdf_id in self.accepted_revisions
@@ -770,31 +815,70 @@ class StatisticsDialog(QDialog):
             if difference["identity"] in self.approved_matches
             or difference["identity"] in self.deferred_matches
         ]
+
+        listed = {difference["identity"] for difference in decisions}
+        for identity in self.approved_matches - listed:
+            statistics_item = next(
+                (
+                    item
+                    for item in self.entries
+                    if (
+                        item["scheme"],
+                        item["file_name"],
+                        item["submission_time"],
+                        item["note_count"],
+                    )
+                    == identity[:4]
+                ),
+                None,
+            )
+            settlement_item = next(
+                (
+                    item
+                    for item in paid_entries
+                    if (
+                        item["scheme"],
+                        item["file_name"],
+                        item["note_count"],
+                    )
+                    == identity[4:]
+                ),
+                None,
+            )
+            if statistics_item is not None and settlement_item is not None:
+                decisions.append(
+                    {
+                        "identity": identity,
+                        "statistics": statistics_item,
+                        "settlement": settlement_item,
+                    }
+                )
+
         if not decisions:
             QMessageBox.information(
                 self, "Decyzje rozliczeń", "Brak zapisanych decyzji."
             )
             return
 
-        labels = []
+        rows = []
         for difference in decisions:
             item = difference["statistics"]
-            state = (
-                "Uznano PDF"
-                if difference["identity"] in self.approved_matches
-                else "Do wyjaśnienia"
-            )
-            labels.append(
-                f"{state} | {item['scheme']} | {item['note_count']} | "
-                f"{item['file_name']}"
+            is_accepted = difference["identity"] in self.approved_matches
+            state = "Uznano PDF" if is_accepted else "Do wyjaśnienia"
+            rows.append(
+                (
+                    (
+                        f"{state} | {item['scheme']} | {item['note_count']} | "
+                        f"{item['file_name']}"
+                    ),
+                    difference,
+                    is_accepted,
+                )
             )
 
-        selected, accepted = QInputDialog.getItem(
-            self, "Decyzje rozliczeń", "Wybierz pozycję:", labels, 0, False
-        )
-        if not accepted:
+        difference = self._choose_review_item("Decyzje rozliczeń", rows)
+        if difference is None:
             return
-        difference = decisions[labels.index(selected)]
         item = difference["statistics"]
         other = difference["settlement"]
 

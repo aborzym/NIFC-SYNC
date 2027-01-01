@@ -154,6 +154,13 @@ def normalize_scan_url(url):
     return normalized
 
 
+def get_scan_package_key(url):
+    if polish_music_sources.supports(url):
+        manuscript_id = polish_music_sources.get_manuscript_id(url)
+        return f"polish-music-sources:{manuscript_id}"
+    return normalize_scan_url(url)
+
+
 def folder_matches_scan_group(
     folder_name,
     group_key,

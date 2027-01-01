@@ -1,3 +1,6 @@
+import base64
+import json
+import shutil
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -26,6 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from core import __version__
+from core.catalog import build_scan_indexes
 from core.configuration import ConfigurationStore
 from core.credentials import (
     CredentialStore,
@@ -47,9 +51,11 @@ from core.network import (
     format_smb_location,
 )
 from core.scan_manifest import (
+    MANIFEST_FILENAME,
     validate_scan_manifest,
 )
 from core.scan_sync import ScanDownloadRequest
+from core.scans import extract_scan_url, get_scan_group_key, get_scan_package_key
 from core.settlement_store import SettlementStore
 from core.settlements import compare_statistics
 from core.submission import (
@@ -662,6 +668,7 @@ class MainWindow(QMainWindow):
         configuration = self._restore_network_share(configuration)
 
         if configuration is None:
+            self._catalog_thread_finished()
             return
 
         self.statusBar().clearMessage()
@@ -682,14 +689,14 @@ class MainWindow(QMainWindow):
             credentials = self.credential_store.load(configuration.nifc_username)
         except CredentialStoreError as error:
             self._catalog_failed(str(error))
-            self.connection_button.setEnabled(True)
+            self._catalog_thread_finished()
             return
 
         if credentials is None:
             self._catalog_failed(
                 "Nie znaleziono danych logowania w systemowym magazynie haseł."
             )
-            self.connection_button.setEnabled(True)
+            self._catalog_thread_finished()
             return
 
         self.catalog_thread = QThread(self)
@@ -725,7 +732,7 @@ class MainWindow(QMainWindow):
             workflow = self.workflows.get(workflow_name)
             file_count = len(workflow["files"]) if workflow else 0
             radio_button.setText(f"{labels[workflow_name]} ({file_count})")
-            radio_button.setEnabled(workflow is not None)
+            radio_button.setEnabled(False)
 
         self.statusBar().showMessage("Gotowy")
         self.connection_label.setText(f"Zalogowano jako: {user_name}")
@@ -737,9 +744,10 @@ class MainWindow(QMainWindow):
         self._stop_activity_indicator()
         self.connection_button.setText("Rozłącz")
         self._set_connection_button_action("disconnect")
-        self.connection_button.setEnabled(True)
 
     def _catalog_failed(self, message):
+        self.workflows = {}
+        self._set_workflow_counts_empty()
         self.log_view.append(f"BŁĄD: {message}")
         self.statusBar().showMessage("Błąd połączenia")
         self.connection_label.setText("Brak połączenia")
@@ -753,8 +761,12 @@ class MainWindow(QMainWindow):
     def _catalog_thread_finished(self):
         self.catalog_thread = None
         self.catalog_worker = None
-        if not self.workflows:
-            self.connection_button.setEnabled(True)
+        self._set_controls_enabled(True)
+
+        self.diplomatic_radio.setEnabled("KRN-diplomatic" in self.workflows)
+        self.modern_radio.setEnabled("KRN-modern" in self.workflows)
+        self.xml_radio.setEnabled("XML" in self.workflows)
+        self._update_sync_button()
 
     def _toggle_connection(self):
         if self.workflows:
@@ -805,6 +817,7 @@ class MainWindow(QMainWindow):
         can_start = (
             has_catalog
             and has_destination
+            and self.catalog_thread is None
             and self.sync_thread is None
             and self.submission_thread is None
         )
@@ -1083,6 +1096,125 @@ class MainWindow(QMainWindow):
 
             folder.rename(target)
             self.log_view.append(f"PRZENIESIONO DO WYSŁANE: {target}")
+            scans = target / "skany"
+            if scans.is_dir() and not scans.is_symlink():
+                group_key = get_scan_group_key(match[3] + ".krn")
+                urls_by_group, sources_by_url = build_scan_indexes(
+                    self.workflows.values()
+                )
+                manifest_path = scans / MANIFEST_FILENAME
+
+                if manifest_path.is_file():
+                    try:
+                        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                        source_url = manifest["source_url"]
+                        source_keys = {get_scan_package_key(source_url)}
+                    except (OSError, ValueError, TypeError, KeyError):
+                        source_keys = set()
+                else:
+                    source_keys = {
+                        get_scan_package_key(sources_by_url[url]["url"])
+                        for url in urls_by_group.get(group_key, ())
+                    }
+
+                recipients = []
+
+                uncertain = False
+                for candidate in base.iterdir():
+                    if candidate.name in {"DO WYSŁANIA", "WYSŁANE"}:
+                        continue
+                    if candidate.name.startswith("."):
+                        continue
+                    if candidate.is_symlink():
+                        uncertain = True
+                        continue
+                    if not candidate.is_dir():
+                        continue
+
+                    candidate_match = FOLDER.fullmatch(
+                        candidate.name
+                    ) or PREFIXED_FOLDER.fullmatch(candidate.name)
+                    if candidate_match is None:
+                        if any(
+                            item.is_file()
+                            and item.suffix.lower()
+                            in {".krn", ".xml", ".musicxml", ".mxl", ".mscz"}
+                            for item in candidate.iterdir()
+                        ):
+                            uncertain = True
+                        continue
+
+                    score_files = [
+                        item
+                        for item in candidate.iterdir()
+                        if item.is_file()
+                        and not item.is_symlink()
+                        and item.suffix.lower()
+                        in {".krn", ".xml", ".musicxml", ".mxl", ".mscz"}
+                    ]
+
+                    candidate_uncertain = False
+                    matched_candidate = False
+                    for item in score_files:
+                        item_group = get_scan_group_key(item.name)
+                        urls = urls_by_group.get(item_group, ())
+                        if urls:
+                            package_keys = {
+                                get_scan_package_key(sources_by_url[url]["url"])
+                                for url in urls
+                            }
+                        else:
+                            try:
+                                local_url = extract_scan_url(
+                                    {
+                                        "name": item.name,
+                                        "content": base64.b64encode(
+                                            item.read_bytes()
+                                        ).decode("ascii"),
+                                    }
+                                )
+                            except (OSError, ValueError, TypeError):
+                                local_url = None
+                            package_keys = (
+                                {get_scan_package_key(local_url)}
+                                if local_url
+                                else set()
+                            )
+
+                        if len(package_keys) != 1:
+                            candidate_uncertain = True
+                        elif package_keys == source_keys:
+                            recipients.append((int(candidate_match[1]), candidate))
+                            matched_candidate = True
+                            break
+
+                    if candidate_uncertain and not matched_candidate:
+                        uncertain = True
+
+                try:
+                    if len(source_keys) != 1 or uncertain:
+                        self.log_view.append(
+                            "Skany zachowano w WYSŁANE — nie można pewnie "
+                            "ustalić źródeł wszystkich pozostałych plików."
+                        )
+                    elif recipients:
+                        recipient = min(recipients)[1]
+                        destination_scans = recipient / "skany"
+                        if destination_scans.exists() or destination_scans.is_symlink():
+                            raise FileExistsError(f"Skany już istnieją w: {recipient}")
+                        scans.rename(destination_scans)
+                        self.log_view.append(f"PRZENIESIONO SKANY DO: {recipient}")
+                    else:
+                        shutil.rmtree(scans)
+                        self.log_view.append(
+                            "USUNIĘTO SKANY — żaden pozostały plik "
+                            "nie korzysta z tego pakietu."
+                        )
+                except OSError as error:
+                    self.log_view.append(
+                        f"Folder jest w WYSŁANE; skany zachowano w nim: {error}"
+                    )
+
             try:
                 refresh_folder_index(
                     replace(configuration, destination=base),
@@ -1105,8 +1237,6 @@ class MainWindow(QMainWindow):
         self.progress_stage_label.clear()
         self.submission_thread = None
         self.submission_worker = None
-        self._set_controls_enabled(True)
-        self._update_sync_button()
 
         if self.submission_succeeded:
             try:
@@ -1116,6 +1246,9 @@ class MainWindow(QMainWindow):
                     f"Plik wysłany, ale folder pozostał na miejscu: {error}"
                 )
             self.load_catalog()
+        else:
+            self._set_controls_enabled(True)
+            self._update_sync_button()
 
     def _open_download_dialog(self):
         selected_workflow = self._selected_workflow()

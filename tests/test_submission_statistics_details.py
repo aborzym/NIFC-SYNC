@@ -1,3 +1,4 @@
+import base64
 import os
 import tempfile
 import unittest
@@ -79,6 +80,195 @@ class SubmissionStatisticsDetailsTest(unittest.TestCase):
                 "moja edycja",
             )
             refresh.assert_called_once()
+
+    def test_sent_folder_passes_scans_to_lowest_numbered_remaining_project(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            stem = "pl-sa--227-a-vi-31--001"
+            folders = []
+            for number, part in ((110, 1), (102, 2), (103, 3)):
+                name = f"{stem}-{part:03d}_utwor"
+                folder = base / f"{number:03d} - D - {name}"
+                folder.mkdir()
+                if number == 102:
+                    (folder / "podglad.mscz").write_bytes(b"bez URL-scan")
+                score = folder / f"{name}.krn"
+                score.write_text("transkrypcja", encoding="utf-8")
+                folders.append((folder, score))
+
+            scans = folders[0][0] / "skany"
+            scans.mkdir()
+            (scans / "skan.pdf").write_bytes(b"potrzebny skan")
+
+            configuration = AppConfiguration(
+                destination=base,
+                naming_profile="andrzej-borzym",
+                folder_index_role="master",
+            )
+            api_files = []
+            for page, (_folder, score) in enumerate(folders, start=1):
+                content = (
+                    f"!!!URL-scan: https://polish.musicsources.pl/"
+                    f"pl/lokalizacje/galeria/rekopisy/9658/{page}\n"
+                )
+                api_files.append(
+                    {
+                        "name": score.name,
+                        "content": base64.b64encode(content.encode("utf-8")).decode(
+                            "ascii"
+                        ),
+                    }
+                )
+            window = SimpleNamespace(
+                configuration_store=Mock(),
+                destination_path=base,
+                workflows={"KRN-diplomatic": {"files": api_files}},
+                submission_file_path=folders[0][1],
+                submission_project_key=f"D - {folders[0][1].stem}",
+                log_view=Mock(),
+            )
+            window.configuration_store.load.return_value = configuration
+
+            with patch("gui.main_window.refresh_folder_index"):
+                MainWindow._move_submitted_folder(window)
+
+            sent = base / "WYSŁANE" / folders[0][0].name
+            self.assertTrue(sent.is_dir())
+            self.assertFalse((sent / "skany").exists())
+            self.assertEqual(
+                (folders[1][0] / "skany" / "skan.pdf").read_bytes(),
+                b"potrzebny skan",
+            )
+            self.assertFalse((folders[2][0] / "skany").exists())
+
+            window.submission_file_path = folders[1][1]
+            window.submission_project_key = f"D - {folders[1][1].stem}"
+            with patch("gui.main_window.refresh_folder_index"):
+                MainWindow._move_submitted_folder(window)
+
+            self.assertTrue((base / "WYSŁANE" / folders[1][0].name).is_dir())
+            self.assertTrue((folders[2][0] / "skany" / "skan.pdf").is_file())
+
+            window.submission_file_path = folders[2][1]
+            window.submission_project_key = f"D - {folders[2][1].stem}"
+            with patch("gui.main_window.refresh_folder_index"):
+                MainWindow._move_submitted_folder(window)
+
+            self.assertTrue((base / "WYSŁANE" / folders[2][0].name).is_dir())
+            self.assertFalse((base / "WYSŁANE" / folders[2][0].name / "skany").exists())
+
+    def test_existing_scans_are_not_overwritten_after_submission(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            sent_project = base / "110 - D - pl-sa--227--001-001_utwor"
+            remaining = base / "102 - D - pl-sa--227--001-002_utwor"
+            for folder in (sent_project, remaining):
+                folder.mkdir()
+                (folder / f"{folder.name.split(' - ', 2)[2]}.krn").write_text(
+                    "transkrypcja", encoding="utf-8"
+                )
+
+            original_scans = sent_project / "skany"
+            original_scans.mkdir()
+            (original_scans / "skan.pdf").write_bytes(b"oryginal")
+            existing_scans = remaining / "skany"
+            existing_scans.mkdir()
+            (existing_scans / "skan.pdf").write_bytes(b"nie nadpisuj")
+
+            score = next(sent_project.glob("*.krn"))
+            configuration = AppConfiguration(
+                destination=base,
+                naming_profile="andrzej-borzym",
+                folder_index_role="master",
+            )
+            api_files = []
+            for page, folder in enumerate((sent_project, remaining), start=1):
+                name = next(folder.glob("*.krn")).name
+                content = (
+                    "!!!URL-scan: https://polish.musicsources.pl/"
+                    f"pl/lokalizacje/galeria/rekopisy/9658/{page}\n"
+                )
+                api_files.append(
+                    {
+                        "name": name,
+                        "content": base64.b64encode(content.encode("utf-8")).decode(
+                            "ascii"
+                        ),
+                    }
+                )
+            window = SimpleNamespace(
+                configuration_store=Mock(),
+                destination_path=base,
+                workflows={"KRN-diplomatic": {"files": api_files}},
+                submission_file_path=score,
+                submission_project_key=f"D - {score.stem}",
+                log_view=Mock(),
+            )
+            window.configuration_store.load.return_value = configuration
+
+            with patch("gui.main_window.refresh_folder_index"):
+                MainWindow._move_submitted_folder(window)
+
+            self.assertEqual(
+                (existing_scans / "skan.pdf").read_bytes(), b"nie nadpisuj"
+            )
+            self.assertEqual(
+                (
+                    base / "WYSŁANE" / sent_project.name / "skany" / "skan.pdf"
+                ).read_bytes(),
+                b"oryginal",
+            )
+            window.log_view.append.assert_any_call(
+                f"Folder jest w WYSŁANE; skany zachowano w nim: "
+                f"Skany już istnieją w: {remaining}"
+            )
+
+    def test_unknown_scan_source_keeps_scans_in_sent_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            outgoing = base / "110 - D - pl-sa--227--001-001_utwor"
+            remaining = base / "projekt o niestandardowej nazwie"
+            outgoing.mkdir()
+            remaining.mkdir()
+
+            score = outgoing / "pl-sa--227--001-001_utwor.krn"
+            score.write_text("transkrypcja", encoding="utf-8")
+            (remaining / "pl-sa--999--001-001_inny.krn").write_text(
+                "brak URL-scan", encoding="utf-8"
+            )
+            scans = outgoing / "skany"
+            scans.mkdir()
+            (scans / "skan.pdf").write_bytes(b"zachowaj")
+
+            url_line = (
+                "!!!URL-scan: https://polish.musicsources.pl/"
+                "pl/lokalizacje/galeria/rekopisy/9658/1\n"
+            )
+            api_file = {
+                "name": score.name,
+                "content": base64.b64encode(url_line.encode("utf-8")).decode("ascii"),
+            }
+            configuration = AppConfiguration(
+                destination=base,
+                naming_profile="andrzej-borzym",
+                folder_index_role="master",
+            )
+            window = SimpleNamespace(
+                configuration_store=Mock(),
+                destination_path=base,
+                workflows={"KRN-diplomatic": {"files": [api_file]}},
+                submission_file_path=score,
+                submission_project_key=f"D - {score.stem}",
+                log_view=Mock(),
+            )
+            window.configuration_store.load.return_value = configuration
+
+            with patch("gui.main_window.refresh_folder_index"):
+                MainWindow._move_submitted_folder(window)
+
+            sent_scans = base / "WYSŁANE" / outgoing.name / "skany"
+            self.assertEqual((sent_scans / "skan.pdf").read_bytes(), b"zachowaj")
+            self.assertTrue(remaining.is_dir())
 
     def test_local_modification_time_and_preview(self):
         with tempfile.TemporaryDirectory() as directory:
